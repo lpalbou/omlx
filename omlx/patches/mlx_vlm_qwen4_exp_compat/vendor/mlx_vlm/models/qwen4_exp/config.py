@@ -162,6 +162,29 @@ class TextConfig(BaseModelConfig):
                 raise ValueError(f"rope_parameters must contain keys {required_keys}")
 
 
+def _with_block_inject_entries(quantization):
+    """Give each block's injection projection its mix-down projection's entry.
+
+    mlx-lm's Qwen4 layout stores the injection rows at the end of
+    ``input_mix_weight_down``; the loader splits them into
+    ``block_inject_weight``. A mixed-precision checkpoint lists only the stored
+    name, so without this the split-off rows are built at the global default
+    width and their packed weights do not fit (an 8-bit hyper connection in a
+    4-bit model: expected (4, 1024), received (4, 2048)).
+    """
+    if not isinstance(quantization, dict):
+        return quantization
+    out = dict(quantization)
+    for key, value in quantization.items():
+        if isinstance(value, dict) and key.endswith(
+            "_hyper_connection.input_mix_weight_down"
+        ):
+            out.setdefault(
+                key[: -len("input_mix_weight_down")] + "block_inject_weight", value
+            )
+    return out
+
+
 @dataclass
 class ModelConfig(BaseModelConfig):
     text_config: TextConfig
@@ -188,12 +211,14 @@ class ModelConfig(BaseModelConfig):
             self.eos_token_id, self.text_config
         )
         quantization = self.quantization
-        self.quantization = sanitize_quantization_config(quantization)
+        self.quantization = _with_block_inject_entries(
+            sanitize_quantization_config(quantization)
+        )
         if self.quantization_config == quantization:
             self.quantization_config = self.quantization
         else:
-            self.quantization_config = sanitize_quantization_config(
-                self.quantization_config
+            self.quantization_config = _with_block_inject_entries(
+                sanitize_quantization_config(self.quantization_config)
             )
 
     @classmethod

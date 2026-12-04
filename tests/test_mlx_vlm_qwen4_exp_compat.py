@@ -909,6 +909,93 @@ def test_qwen4_mlx_lm_conversion_loads_like_the_runtime_layout(
     assert mx.array_equal(logits[0], logits[1]).item()
 
 
+def test_qwen4_mlx_lm_mixed_precision_hyper_connections_load(monkeypatch, tmp_path):
+    """An mlx-lm checkpoint lists only the stored mix-down projection, which
+    holds the injection rows; they must be built at its width, not the default.
+    """
+    config = _tiny_config()
+    qwen4 = importlib.import_module("mlx_vlm.models.qwen4_exp")
+    language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+    monkeypatch.setattr(language, "_PLE_RUNTIME_MODEL_PATH", None)
+    monkeypatch.setattr(language, "_PLE_RUNTIME_MODE", "resident")
+    mx.random.seed(0)
+    model = qwen4.Model(config)
+    model.update(
+        tree_map(
+            lambda p: (
+                mx.round(mx.random.normal(p.shape) * 4) / 64
+                if mx.issubdtype(p.dtype, mx.floating)
+                else p
+            ),
+            model.parameters(),
+        )
+    )
+    # The tiny mix-up projection (8 inputs) is narrower than a group and stays float.
+    wide = {"group_size": 32, "bits": 8}
+    nn.quantize(
+        model,
+        **wide,
+        class_predicate=lambda path, module: isinstance(module, nn.Linear)
+        and "hyper_connection" in path
+        and module.weight.shape[-1] % 32 == 0,
+    )
+    params = {
+        key: value
+        for key, value in tree_flatten(model.parameters())
+        if not key.startswith("vision_tower.")
+    }
+    # _mlx_lm_layout appends the injection rows to the packed weight; the
+    # per-row scales and biases are stacked the same way here.
+    stacked = {}
+    for key, value in params.items():
+        if "_hyper_connection.block_inject_weight." in key and not key.endswith(
+            ".weight"
+        ):
+            continue
+        if "_hyper_connection.input_mix_weight_down." in key and not key.endswith(
+            ".weight"
+        ):
+            inject = key.replace("input_mix_weight_down", "block_inject_weight")
+            value = mx.concatenate([value, params[inject]])
+        stacked[key] = value
+    saved = _mlx_lm_layout(model, stacked)
+    stored = [
+        key[: -len(".scales")]
+        for key in saved
+        if "hyper_connection" in key and key.endswith(".scales")
+    ]
+    assert stored and not any("block_inject_weight" in key for key in stored)
+    raw = {
+        "model_type": "qwen4_moe",
+        "text_config": {**vars(config.text_config), "model_type": "qwen4_moe_text"},
+        "image_token_id": 60,
+        "video_token_id": 61,
+        "vision_start_token_id": 58,
+        "vision_end_token_id": 59,
+        "vocab_size": 64,
+        "quantization": {"group_size": 32, "bits": 4, **{key: wide for key in stored}},
+    }
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"), saved, metadata={"format": "mlx"}
+    )
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    language.configure_ple_runtime(tmp_path, mode="resident")
+    with (
+        _strip_vision_config_if_orphaned(tmp_path),
+        _force_qwen4_exp_sanitize_on_load(tmp_path),
+    ):
+        loaded = vlm_utils.load_model(tmp_path, lazy=False, strict=True)
+
+    inject = loaded.language_model.model.layers[0].attn_hyper_connection
+    assert inject.block_inject_weight.bits == 8
+    tokens = mx.array([[3, 7, 11, 2, 9, 5, 13]])
+    with mx.stream(mx.cpu):
+        want = model.language_model(tokens).logits
+        got = loaded.language_model(tokens).logits
+        mx.eval(want, got)
+    assert mx.array_equal(want, got).item()
+
+
 @pytest.mark.parametrize("storage", ["affine", "bf16", "fp8"])
 def test_qwen4_resident_ple_looks_up_shard_windows_on_device(storage):
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
